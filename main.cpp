@@ -233,8 +233,13 @@ int main() {
                     if (!(input >> target) || (input >> extraArgument)) {
                         throw std::string("Usage: git checkout <branch-name|commit-id>");
                     }
-
                     workspace.checkout(target);
+                } else if (subcommand == "diff") {
+                    std::string name, extraArgument;
+                    if (!(input >> name) || (input >> extraArgument)) {
+                        throw std::string("Usage: git diff <file-name>");
+                    }
+                    workspace.diff(name);
                 } else {
                     throw std::string("Unknown command: " + command);
                 }

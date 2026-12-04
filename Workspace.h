@@ -79,6 +79,7 @@ public:
                 const std::string& authorName,
                 const std::string& authorEmail);
     void status();
+    void diff(const std::string& name);
     void log();
     void listBranches();
     void createBranch(const std::string& name);

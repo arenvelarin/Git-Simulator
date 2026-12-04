@@ -506,6 +506,60 @@ void Workspace::reset(const std::string& name) {
     }
 }
 
+void Workspace::diff(const std::string& name) {
+    if (name.empty() || name == "." || name == ".." ||
+        name.find_first_of("/\\") != std::string::npos) {
+        throw std::string("Usage: git diff <file-name>");
+    }
+
+    const Repository& repository = currentRepository();
+    const std::string path =
+        relativeDirectoryPath(current, repository.root) + name;
+
+    const File* workingFile = nullptr;
+    for (const File& file : current->files) {
+        if (file.name == name) {
+            workingFile = &file;
+            break;
+        }
+    }
+
+    if (workingFile == nullptr) {
+        throw std::string("File not found: ") + name;
+    }
+
+    const StagedFile* stagedFile = nullptr;
+    for (const StagedFile& file : repository.staging) {
+        if (file.path == path) {
+            stagedFile = &file;
+            break;
+        }
+    }
+
+    if (stagedFile == nullptr) {
+        throw std::string("File not in staging: ") + name;
+    }
+
+    const auto& oldLines = stagedFile->lines;
+    const auto& newLines = workingFile->lines;
+
+    for (std::size_t i = 0; i < oldLines.size() || i < newLines.size(); ++i) {
+        const bool hasOld = i < oldLines.size();
+        const bool hasNew = i < newLines.size();
+
+        if (hasOld && hasNew && oldLines[i] == newLines[i]) {
+            continue;
+        }
+
+        if (hasOld) {
+            std::cout << "- " << (i + 1) << ": " << oldLines[i] << '\n';
+        }
+        if (hasNew) {
+            std::cout << "+ " << (i + 1) << ": " << newLines[i] << '\n';
+        }
+    }
+}
+
 void Workspace::status() {
     Repository& repository = currentRepository();
     const Commit* head = findCommit(repository, headCommitId(repository));
