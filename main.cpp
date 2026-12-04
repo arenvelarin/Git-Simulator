@@ -240,6 +240,12 @@ int main() {
                         throw std::string("Usage: git diff <file-name>");
                     }
                     workspace.diff(name);
+                } else if (subcommand == "merge") {
+                    std::string name, extraArgument;
+                    if (!(input >> name) || (input >> extraArgument)) {
+                        throw std::string("Usage: git merge <branch-name>");
+                    }
+                    workspace.merge(name, userName, userEmail);
                 } else {
                     throw std::string("Unknown command: " + command);
                 }

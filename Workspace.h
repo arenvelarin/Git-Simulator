@@ -23,6 +23,7 @@ private:
         std::string authorEmail;
         std::string date;
         std::vector<StagedFile> snapshot;
+        int secondParentId = 0; // 0 means there is no second parent
     };
 
     struct Branch {
@@ -46,8 +47,14 @@ private:
 
     static Branch& activeBranch(Repository& repository);
     static const Commit* findCommit(const Repository& repository, int id);
+    static bool isAncestor(const Repository& repository,
+                           int ancestorId, int descendantId);
+    static int findMergeBase(const Repository& repository,
+                             int leftId, int rightId);
     static int headCommitId(Repository& repository);
     void ensureCheckoutClean(Repository& repository);
+    void restoreSnapshot(Repository& repository,
+                         const std::vector<StagedFile>& destination);
 
     static bool sameSnapshot(const std::vector<StagedFile>& left,
                              const std::vector<StagedFile>& right);
@@ -85,6 +92,9 @@ public:
     void createBranch(const std::string& name);
     void deleteBranch(const std::string& name);
     void checkout(const std::string& name);
+    void merge(const std::string& name,
+               const std::string& authorName,
+               const std::string& authorEmail);
 };
 
 #endif

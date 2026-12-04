@@ -380,6 +380,65 @@ const Workspace::Commit* Workspace::findCommit(
     return nullptr;
 }
 
+bool Workspace::isAncestor(const Repository& repository,
+                            int ancestorId, int descendantId) {
+    if (ancestorId == 0 || descendantId == 0) {
+        return false;
+    }
+
+    std::vector<int> pending{descendantId};
+    std::vector<int> visited;
+
+    while (!pending.empty()) {
+        const int id = pending.back();
+        pending.pop_back();
+
+        bool alreadyVisited = false;
+        for (int seenId : visited) {
+            if (seenId == id) {
+                alreadyVisited = true;
+                break;
+            }
+        }
+        if (alreadyVisited) {
+            continue;
+        }
+        visited.push_back(id);
+
+        const Commit* commit = findCommit(repository, id);
+        if (commit == nullptr) {
+            continue;
+        }
+        if (id == ancestorId) {
+            return true;
+        }
+
+        if (commit->parentId != 0) {
+            pending.push_back(commit->parentId);
+        }
+        if (commit->secondParentId != 0) {
+            pending.push_back(commit->secondParentId);
+        }
+    }
+
+    return false;
+}
+
+int Workspace::findMergeBase(const Repository& repository,
+                             int leftId, int rightId) {
+    // Commit IDs increase as new commits are created.
+    // Visit newer commits first to skip older common ancestors.
+    for (auto it = repository.commits.rbegin();
+         it != repository.commits.rend(); ++it) {
+        if (isAncestor(repository, it->id, leftId) &&
+            isAncestor(repository, it->id, rightId)) {
+            return it->id;
+        }
+    }
+
+    return 0; // No common ancestor.
+}
+
 int Workspace::headCommitId(Repository& repository) {
     if (repository.detachedCommitId != 0) {
         return repository.detachedCommitId;
@@ -733,56 +792,9 @@ void Workspace::deleteBranch(const std::string& name) {
     throw std::string("Branch not found: ") + name;
 }
 
-void Workspace::checkout(const std::string& name) {
-    Repository& repository = currentRepository();
-
-    bool byId = !name.empty();
-    for (char ch : name) {
-        if (ch < '0' || ch > '9') {
-            byId = false;
-            break;
-        }
-    }
-
-    const Commit* target = nullptr;
-
-    if (byId) {
-        for (const Commit& commit : repository.commits) {
-            if (std::to_string(commit.id) == name) {
-                target = &commit;
-                break;
-            }
-        }
-
-        if (target == nullptr) {
-            throw std::string("Commit not found: ") + name;
-        }
-    } else {
-        const Branch* targetBranch = nullptr;
-        for (const Branch& branch : repository.branches) {
-            if (branch.name == name) {
-                targetBranch = &branch;
-                break;
-            }
-        }
-
-        if (targetBranch == nullptr) {
-            throw std::string("Branch not found: ") + name;
-        }
-
-        if (repository.detachedCommitId == 0 && name == repository.branchName) {
-            std::cout << "Already on '" << name << "'\n";
-            return;
-        }
-
-        target = findCommit(repository, targetBranch->tipCommitId);
-    }
-
-    ensureCheckoutClean(repository);
-
-    const std::vector<StagedFile> emptySnapshot;
-    const auto& destination = target != nullptr ? target->snapshot : emptySnapshot;
-
+void Workspace::restoreSnapshot(
+    Repository& repository,
+    const std::vector<StagedFile>& destination) {
     auto hasPath = [](const std::vector<StagedFile>& files,
                       const std::string& path) {
         for (const StagedFile& file : files) {
@@ -899,6 +911,59 @@ void Workspace::checkout(const std::string& name) {
     }
 
     repository.staging = destination;
+}
+
+void Workspace::checkout(const std::string& name) {
+    Repository& repository = currentRepository();
+
+    bool byId = !name.empty();
+    for (char ch : name) {
+        if (ch < '0' || ch > '9') {
+            byId = false;
+            break;
+        }
+    }
+
+    const Commit* target = nullptr;
+
+    if (byId) {
+        for (const Commit& commit : repository.commits) {
+            if (std::to_string(commit.id) == name) {
+                target = &commit;
+                break;
+            }
+        }
+
+        if (target == nullptr) {
+            throw std::string("Commit not found: ") + name;
+        }
+    } else {
+        const Branch* targetBranch = nullptr;
+        for (const Branch& branch : repository.branches) {
+            if (branch.name == name) {
+                targetBranch = &branch;
+                break;
+            }
+        }
+
+        if (targetBranch == nullptr) {
+            throw std::string("Branch not found: ") + name;
+        }
+
+        if (repository.detachedCommitId == 0 && name == repository.branchName) {
+            std::cout << "Already on '" << name << "'\n";
+            return;
+        }
+
+        target = findCommit(repository, targetBranch->tipCommitId);
+    }
+
+    ensureCheckoutClean(repository);
+
+    const std::vector<StagedFile> emptySnapshot;
+    const auto& destination = target != nullptr ? target->snapshot : emptySnapshot;
+
+    restoreSnapshot(repository, destination);
 
     if (byId) {
         repository.detachedCommitId = target->id;
@@ -908,4 +973,179 @@ void Workspace::checkout(const std::string& name) {
         repository.detachedCommitId = 0;
         std::cout << "Switched to branch '" << name << "'\n";
     }
+}
+
+void Workspace::merge(const std::string& name,
+                      const std::string& authorName,
+                      const std::string& authorEmail) {
+    Repository& repository = currentRepository();
+
+    if (repository.detachedCommitId != 0) {
+        throw std::string("Cannot merge in detached HEAD state");
+    }
+
+    const Branch* targetBranch = nullptr;
+    for (const Branch& branch : repository.branches) {
+        if (branch.name == name) {
+            targetBranch = &branch;
+            break;
+        }
+    }
+
+    if (targetBranch == nullptr) {
+        throw std::string("Branch not found: ") + name;
+    }
+
+    Branch& currentBranch = activeBranch(repository);
+    const int currentId = currentBranch.tipCommitId;
+    const int targetId = targetBranch->tipCommitId;
+
+    // Check both staging and the working tree before changing anything.
+    const Commit* head = findCommit(repository, currentId);
+    const std::vector<StagedFile> emptySnapshot;
+    const auto& committed = head != nullptr ? head->snapshot : emptySnapshot;
+
+    std::vector<StagedFile> working;
+    collectFiles(repository.root, "", working);
+
+    if (!sameSnapshot(repository.staging, committed) ||
+        !sameSnapshot(working, repository.staging)) {
+        throw std::string("Commit or discard your changes before merge");
+    }
+
+    if (targetId == 0 || currentId == targetId ||
+        isAncestor(repository, targetId, currentId)) {
+        std::cout << "Already up to date\n";
+        return;
+    }
+
+    if (currentId == 0 || isAncestor(repository, currentId, targetId)) {
+        const Commit* target = findCommit(repository, targetId);
+        if (target == nullptr) {
+            throw std::string("Commit not found");
+        }
+
+        restoreSnapshot(repository, target->snapshot);
+        currentBranch.tipCommitId = targetId;
+        std::cout << "Fast-forward\n";
+        return;
+    }
+
+    const Commit* base = findCommit(
+        repository, findMergeBase(repository, currentId, targetId));
+    const Commit* target = findCommit(repository, targetId);
+
+    if (base == nullptr || target == nullptr) {
+        throw std::string("Cannot find the snapshots for three-way merge");
+    }
+
+    const auto& baseFiles = base->snapshot;
+    const auto& ourFiles = committed;
+    const auto& theirFiles = target->snapshot;
+
+    std::vector<std::string> paths;
+    for (const auto* snapshot : {&baseFiles, &ourFiles, &theirFiles}) {
+        for (const StagedFile& file : *snapshot) {
+            bool seen = false;
+            for (const std::string& path : paths) {
+                if (path == file.path) {
+                    seen = true;
+                    break;
+                }
+            }
+            if (!seen) {
+                paths.push_back(file.path);
+            }
+        }
+    }
+
+    auto fileAt = [](const std::vector<StagedFile>& snapshot,
+                     const std::string& path) -> const StagedFile* {
+        for (const StagedFile& file : snapshot) {
+            if (file.path == path) {
+                return &file;
+            }
+        }
+        return nullptr;
+    };
+
+    auto sameFile = [](const StagedFile* a, const StagedFile* b) {
+        if (a == nullptr || b == nullptr) {
+            return a == b;
+        }
+        return a->lines == b->lines;
+    };
+
+    std::vector<StagedFile> merged;
+    for (const std::string& path : paths) {
+        const StagedFile* original = fileAt(baseFiles, path);
+        const StagedFile* ours = fileAt(ourFiles, path);
+        const StagedFile* theirs = fileAt(theirFiles, path);
+
+        const StagedFile* chosen = nullptr;
+        if (sameFile(ours, theirs) || sameFile(theirs, original)) {
+            chosen = ours;
+        } else if (sameFile(ours, original)) {
+            chosen = theirs;
+        } else {
+            // Both branches changed this path. Compare matching line numbers.
+            if (original == nullptr || ours == nullptr || theirs == nullptr ||
+                ours->lines.size() != original->lines.size() ||
+                theirs->lines.size() != original->lines.size()) {
+                throw std::string("Cannot auto-merge: ") + path;
+            }
+
+            StagedFile combined = *original;
+            for (std::size_t i = 0; i < original->lines.size(); ++i) {
+                const auto& before = original->lines[i];
+                const auto& left = ours->lines[i];
+                const auto& right = theirs->lines[i];
+
+                if (left == right || right == before) {
+                    combined.lines[i] = left;
+                } else if (left == before) {
+                    combined.lines[i] = right;
+                } else {
+                    throw std::string("Merge conflict in: ") + path;
+                }
+            }
+            merged.push_back(combined);
+            continue;
+        }
+
+        if (chosen != nullptr) {
+            merged.push_back(*chosen);
+        }
+    }
+
+    if (authorName.empty() || authorEmail.empty()) {
+        throw std::string("Set user.name and user.email before committing");
+    }
+
+    const std::time_t now = std::time(nullptr);
+    const std::tm* localTime = std::localtime(&now);
+    if (localTime == nullptr) {
+        throw std::string("Could not read the commit time");
+    }
+
+    std::ostringstream date;
+    date << std::put_time(localTime, "%Y-%m-%d %H:%M:%S");
+
+    const std::string message =
+        "Merge branch '" + name + "' into " + currentBranch.name;
+
+    const int id = nextCommitId;
+    Commit mergeCommit{
+        id, currentId, message, authorName, authorEmail,
+        date.str(), merged
+    };
+    mergeCommit.secondParentId = targetId;
+
+    restoreSnapshot(repository, merged);
+    repository.commits.push_back(mergeCommit);
+    currentBranch.tipCommitId = id;
+    ++nextCommitId;
+
+    std::cout << '[' << currentBranch.name << ' ' << id
+              << "] " << message << '\n';
 }
