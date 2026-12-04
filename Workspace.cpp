@@ -272,6 +272,16 @@ void Workspace::add(const std::string& name) {
 
     const std::string prefix = relativeDirectoryPath(current, repository->root);
     auto& staging = repository->staging;
+    auto& unresolved = repository->unresolvedPaths;
+    auto resolve = [&](const std::string& path) {
+        for (auto it = unresolved.begin(); it != unresolved.end(); ++it) {
+            if (*it == path) {
+                unresolved.erase(it);
+                return true;
+            }
+        }
+        return false;
+    };
 
     if (name == ".") {
         // Remove old entries only for the current directory and its children.
@@ -285,6 +295,13 @@ void Workspace::add(const std::string& name) {
 
         // Copy the files that still exist in this part of the workspace.
         collectFiles(current, prefix, staging);
+        for (auto it = unresolved.begin(); it != unresolved.end();) {
+            if (it->rfind(prefix, 0) == 0) {
+                it = unresolved.erase(it);
+            } else {
+                ++it;
+            }
+        }
         return;
     }
 
@@ -300,11 +317,13 @@ void Workspace::add(const std::string& name) {
             for (StagedFile& stagedFile : staging) {
                 if (stagedFile.path == path) {
                     stagedFile.lines = file.lines;
+                    resolve(path);
                     return;
                 }
             }
 
             staging.push_back(StagedFile{path, file.lines});
+            resolve(path);
             return;
         }
     }
@@ -313,10 +332,14 @@ void Workspace::add(const std::string& name) {
     for (auto it = staging.begin(); it != staging.end(); ++it) {
         if (it->path == path) {
             staging.erase(it);
+            resolve(path);
             return;
         }
     }
 
+    if (resolve(path)) {
+        return;
+    }
     throw std::string("File not found: " + name);
 }
 
@@ -492,7 +515,11 @@ void Workspace::commit(const std::string& message,
     const std::vector<StagedFile> emptySnapshot;
     const auto& previous = head != nullptr ? head->snapshot : emptySnapshot;
 
-    if (sameSnapshot(repository.staging, previous)) {
+    if (!repository.unresolvedPaths.empty()) {
+        throw std::string("Cannot commit: unresolved merge conflicts");
+    }
+
+    if (repository.mergeParentId == 0 && sameSnapshot(repository.staging, previous)) {
         std::vector<StagedFile> workingFiles;
         collectFiles(repository.root, "", workingFiles);
 
@@ -519,9 +546,10 @@ void Workspace::commit(const std::string& message,
     const int id = nextCommitId;
     repository.commits.push_back(Commit{
         id, parentId, message, authorName, authorEmail,
-        date.str(), repository.staging
+        date.str(), repository.staging, repository.mergeParentId
     });
     branch.tipCommitId = id;
+    repository.mergeParentId = 0;
     ++nextCommitId;
 
     std::cout << '[' << repository.branchName << ' ' << id
@@ -915,6 +943,9 @@ void Workspace::restoreSnapshot(
 
 void Workspace::checkout(const std::string& name) {
     Repository& repository = currentRepository();
+    if (repository.mergeParentId != 0) {
+        throw std::string("Finish the current merge before checkout");
+    }
 
     bool byId = !name.empty();
     for (char ch : name) {
@@ -979,6 +1010,9 @@ void Workspace::merge(const std::string& name,
                       const std::string& authorName,
                       const std::string& authorEmail) {
     Repository& repository = currentRepository();
+    if (repository.mergeParentId != 0) {
+        throw std::string("Finish the current merge before merging again");
+    }
 
     if (repository.detachedCommitId != 0) {
         throw std::string("Cannot merge in detached HEAD state");
@@ -1035,11 +1069,11 @@ void Workspace::merge(const std::string& name,
         repository, findMergeBase(repository, currentId, targetId));
     const Commit* target = findCommit(repository, targetId);
 
-    if (base == nullptr || target == nullptr) {
-        throw std::string("Cannot find the snapshots for three-way merge");
+    if (target == nullptr) {
+        throw std::string("Cannot find the target snapshot for three-way merge");
     }
 
-    const auto& baseFiles = base->snapshot;
+    const auto& baseFiles = base != nullptr ? base->snapshot : emptySnapshot;
     const auto& ourFiles = committed;
     const auto& theirFiles = target->snapshot;
 
@@ -1077,6 +1111,8 @@ void Workspace::merge(const std::string& name,
     };
 
     std::vector<StagedFile> merged;
+    std::vector<std::string> conflicts;
+    std::vector<std::string> conflictMessages;
     for (const std::string& path : paths) {
         const StagedFile* original = fileAt(baseFiles, path);
         const StagedFile* ours = fileAt(ourFiles, path);
@@ -1088,26 +1124,58 @@ void Workspace::merge(const std::string& name,
         } else if (sameFile(ours, original)) {
             chosen = theirs;
         } else {
-            // Both branches changed this path. Compare matching line numbers.
-            if (original == nullptr || ours == nullptr || theirs == nullptr ||
-                ours->lines.size() != original->lines.size() ||
-                theirs->lines.size() != original->lines.size()) {
-                throw std::string("Cannot auto-merge: ") + path;
+            if (ours == nullptr || theirs == nullptr) {
+                merged.push_back(ours != nullptr ? *ours : *theirs);
+                conflicts.push_back(path);
+                conflictMessages.push_back("CONFLICT (modify/delete): " + path);
+                continue;
             }
 
-            StagedFile combined = *original;
-            for (std::size_t i = 0; i < original->lines.size(); ++i) {
-                const auto& before = original->lines[i];
-                const auto& left = ours->lines[i];
-                const auto& right = theirs->lines[i];
+            StagedFile combined{path, {}};
+            bool conflict = false;
+            auto lineAt = [](const StagedFile* file, std::size_t i) {
+                return file != nullptr && i < file->lines.size()
+                    ? &file->lines[i] : nullptr;
+            };
+            auto sameLine = [](const std::string* a, const std::string* b) {
+                return a == b || (a != nullptr && b != nullptr && *a == *b);
+            };
 
-                if (left == right || right == before) {
-                    combined.lines[i] = left;
-                } else if (left == before) {
-                    combined.lines[i] = right;
+            for (std::size_t i = 0; lineAt(original, i) != nullptr ||
+                 lineAt(ours, i) != nullptr || lineAt(theirs, i) != nullptr; ++i) {
+                const auto* before = lineAt(original, i);
+                const auto* left = lineAt(ours, i);
+                const auto* right = lineAt(theirs, i);
+                const std::string* line = nullptr;
+                if (sameLine(left, right) || sameLine(right, before)) {
+                    line = left;
+                } else if (sameLine(left, before)) {
+                    line = right;
                 } else {
-                    throw std::string("Merge conflict in: ") + path;
+                    conflict = true;
+                    combined.lines.push_back("<<<<<<< HEAD");
+                    if (left != nullptr) combined.lines.push_back(*left);
+                    combined.lines.push_back("=======");
+                    if (right != nullptr) combined.lines.push_back(*right);
+                    combined.lines.push_back(">>>>>>> " + name);
                 }
+                if (line != nullptr) combined.lines.push_back(*line);
+            }
+
+            // Different files added on both branches are a conflict even if
+            // their shared prefix is identical and only one has extra lines.
+            if (!conflict && original == nullptr) {
+                conflict = true;
+                combined.lines.clear();
+                combined.lines.push_back("<<<<<<< HEAD");
+                for (const auto& line : ours->lines) combined.lines.push_back(line);
+                combined.lines.push_back("=======");
+                for (const auto& line : theirs->lines) combined.lines.push_back(line);
+                combined.lines.push_back(">>>>>>> " + name);
+            }
+            if (conflict) {
+                conflicts.push_back(path);
+                conflictMessages.push_back("CONFLICT (content): Merge conflict in " + path);
             }
             merged.push_back(combined);
             continue;
@@ -1116,6 +1184,26 @@ void Workspace::merge(const std::string& name,
         if (chosen != nullptr) {
             merged.push_back(*chosen);
         }
+    }
+
+    if (!conflicts.empty()) {
+        restoreSnapshot(repository, merged);
+        repository.mergeParentId = targetId;
+        repository.unresolvedPaths = conflicts;
+        for (const auto& path : conflicts) {
+            auto& staging = repository.staging;
+            for (auto it = staging.begin(); it != staging.end(); ++it) {
+                if (it->path == path) {
+                    staging.erase(it);
+                    break;
+                }
+            }
+        }
+        for (const auto& message : conflictMessages) {
+            std::cout << message << '\n';
+        }
+        std::cout << "Automatic merge failed; fix conflicts and then commit the result.\n";
+        return;
     }
 
     if (authorName.empty() || authorEmail.empty()) {

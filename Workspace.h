@@ -38,6 +38,8 @@ private:
         std::vector<Commit> commits;
         std::vector<Branch> branches;
         int detachedCommitId = 0; // 0 means HEAD is attached to a branch
+        int mergeParentId = 0;
+        std::vector<std::string> unresolvedPaths{};
     };
 
     std::vector<Repository> repositories;
